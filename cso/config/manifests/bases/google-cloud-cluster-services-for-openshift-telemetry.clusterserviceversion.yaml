@@ -87,8 +87,9 @@ spec:
 
     Follow [these][guidelink] steps to install and configure the Telemetry agent.
 
-    ## Release Notes 0.0.8
+    ## Release Notes 0.0.9
 
+    * The controller's `/metrics` endpoint now serves TLS using a certificate issued by the OpenShift Service CA, so Prometheus can verify it instead of skipping certificate validation.
     * Updated container base images and dependencies to address security vulnerabilities.
 
     ## Support
