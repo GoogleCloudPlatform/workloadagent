@@ -27,8 +27,12 @@ import (
 	"sync"
 	"time"
 
-	"cloud.google.com/go/monitoring/apiv3"
+	"cloud.google.com/go/monitoring/apiv3/v2"
+	"github.com/googleapis/gax-go/v2"
 	"github.com/sijms/go-ora"
+	"google.golang.org/api/option"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/keepalive"
 
 	"golang.org/x/exp/maps"
 	"github.com/gammazero/workerpool"
@@ -44,6 +48,7 @@ import (
 	mpb "google.golang.org/genproto/googleapis/api/metric"
 	mrespb "google.golang.org/genproto/googleapis/api/monitoredres"
 	cpb "cloud.google.com/go/monitoring/apiv3/v2/monitoringpb"
+	monitoringpb "cloud.google.com/go/monitoring/apiv3/v2/monitoringpb"
 	mrpb "cloud.google.com/go/monitoring/apiv3/v2/monitoringpb"
 	tspb "google.golang.org/protobuf/types/known/timestamppb"
 	configpb "github.com/GoogleCloudPlatform/workloadagent/protos/configuration"
@@ -53,8 +58,6 @@ const (
 	metricURL   = "workload.googleapis.com/oracle"
 	dbViewQuery = `SELECT d.dbid, d.db_unique_name, d.database_role, p.name AS pdb_name FROM v$database d LEFT JOIN v$pdbs p ON 1=1`
 	healthQuery = `SELECT 1 FROM dual`
-	// sendTimeSeriesTimeout bounds sending query metrics to Cloud Monitoring, including retries.
-	sendTimeSeriesTimeout = 30 * time.Second
 	// startupQueryTimeout bounds each database call made while creating the collector, so that a
 	// stalled database can't hang New.
 	startupQueryTimeout = 10 * time.Second
@@ -66,9 +69,18 @@ const (
 	// authRetryInterval is how often a service disabled by a retryable authentication error is
 	// retried.
 	authRetryInterval = time.Hour
+	// Conservative gRPC keepalive parameters for Cloud Monitoring so half-open sockets are
+	// detected and recycled even without a prior GOAWAY, while staying within GFE ping limits.
+	monitoringKeepaliveTime    = time.Minute
+	monitoringKeepaliveTimeout = 20 * time.Second
 )
 
 var (
+	// sendTimeSeriesTimeout bounds sending metrics to Cloud Monitoring, including retries.
+	sendTimeSeriesTimeout = 30 * time.Second
+	// createTimeSeriesTimeout bounds each CreateTimeSeries RPC attempt so a stalled attempt fails
+	// fast enough for CreateTimeSeriesWithRetry to retry within sendTimeSeriesTimeout.
+	createTimeSeriesTimeout = 10 * time.Second
 	// Patterns for Oracle error codes related to authentication and session logon privileges. Word
 	// boundaries prevent matching longer codes (e.g. ORA-10456 contains "ORA-1045"), and matching is
 	// case-insensitive because go_ora formats some errors as "ora-%d".
@@ -254,7 +266,14 @@ func New(ctx context.Context, config *configpb.Configuration) (*MetricCollector,
 		return nil, fmt.Errorf("initializing GCE services: %w", err)
 	}
 
-	metricClient, err := monitoring.NewMetricClient(ctx)
+	metricClient, err := monitoring.NewMetricClient(
+		ctx,
+		option.WithGRPCDialOption(grpc.WithKeepaliveParams(keepalive.ClientParameters{
+			Time:                monitoringKeepaliveTime,
+			Timeout:             monitoringKeepaliveTimeout,
+			PermitWithoutStream: true,
+		})),
+	)
 	if err != nil {
 		usagemetrics.Error(usagemetrics.MetricClientCreationFailure)
 		return nil, fmt.Errorf("creating metric service client: %w", err)
@@ -344,12 +363,38 @@ func (c *MetricCollector) checkDatabaseHealth(ctx context.Context) map[string]*S
 	return statusData
 }
 
+type timeoutTimeSeriesCreator struct {
+	creator cloudmonitoring.TimeSeriesCreator
+	timeout time.Duration
+}
+
+func (t *timeoutTimeSeriesCreator) CreateTimeSeries(ctx context.Context, req *monitoringpb.CreateTimeSeriesRequest, opts ...gax.CallOption) error {
+	if t.timeout <= 0 {
+		return t.creator.CreateTimeSeries(ctx, req, opts...)
+	}
+	attemptCtx, cancel := context.WithTimeout(ctx, t.timeout)
+	defer cancel()
+	return t.creator.CreateTimeSeries(attemptCtx, req, opts...)
+}
+
+// sendTimeSeries sends metrics to Cloud Monitoring with an overall sendTimeSeriesTimeout budget
+// and a shorter createTimeSeriesTimeout per RPC attempt so retries can run after a stalled call.
+func (c *MetricCollector) sendTimeSeries(ctx context.Context, ts []*mrpb.TimeSeries) (int, int, error) {
+	sendCtx, sendCancel := context.WithTimeout(ctx, sendTimeSeriesTimeout)
+	defer sendCancel()
+	creator := &timeoutTimeSeriesCreator{
+		creator: c.TimeSeriesCreator,
+		timeout: createTimeSeriesTimeout,
+	}
+	return cloudmonitoring.SendTimeSeries(sendCtx, ts, creator, c.BackOffs, c.Config.GetCloudProperties().GetProjectId())
+}
+
 // SendHealthMetricsToCloudMonitoring sends health metrics to Cloud Monitoring.
 func (c *MetricCollector) SendHealthMetricsToCloudMonitoring(ctx context.Context) []*mrpb.TimeSeries {
 	statusData := c.checkDatabaseHealth(ctx)
 	ts := createHealthMetrics(ctx, statusData, c.Config)
 
-	sent, batchCount, err := cloudmonitoring.SendTimeSeries(ctx, ts, c.TimeSeriesCreator, c.BackOffs, c.Config.GetCloudProperties().GetProjectId())
+	sent, batchCount, err := c.sendTimeSeries(ctx, ts)
 	if err != nil {
 		log.CtxLogger(ctx).Errorw("Failed to send health metrics to Cloud Monitoring", "error", err)
 		usagemetrics.Error(usagemetrics.OracleMetricCollectionFailure)
@@ -608,9 +653,7 @@ func executeQueryAndSendMetrics(ctx context.Context, opts queryOptions) []*mrpb.
 
 	// Use a separate timeout for sending metrics so that QueryTimeout only bounds SQL execution and
 	// scanning, and Cloud Monitoring retries (BackOffs) have room to complete.
-	sendCtx, sendCancel := context.WithTimeout(ctx, sendTimeSeriesTimeout)
-	defer sendCancel()
-	sent, batchCount, err := cloudmonitoring.SendTimeSeries(sendCtx, ts, opts.collector.TimeSeriesCreator, opts.collector.BackOffs, opts.collector.Config.GetCloudProperties().GetProjectId())
+	sent, batchCount, err := opts.collector.sendTimeSeries(ctx, ts)
 	if err != nil {
 		log.CtxLogger(ctx).Errorw("Failed to send metrics to Cloud Monitoring", "query_name", queryName, "service_name", opts.serviceName, "error", err)
 		usagemetrics.Error(usagemetrics.OracleMetricCollectionFailure)

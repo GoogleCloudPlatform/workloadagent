@@ -33,6 +33,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"github.com/googleapis/gax-go/v2"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/testing/protocmp"
 	"github.com/GoogleCloudPlatform/workloadagentplatform/sharedlibraries/cloudmonitoring"
@@ -45,6 +46,7 @@ import (
 	mpb "google.golang.org/genproto/googleapis/api/metric"
 	mrespb "google.golang.org/genproto/googleapis/api/monitoredres"
 	cpb "cloud.google.com/go/monitoring/apiv3/v2/monitoringpb"
+	monitoringpb "cloud.google.com/go/monitoring/apiv3/v2/monitoringpb"
 	mrpb "cloud.google.com/go/monitoring/apiv3/v2/monitoringpb"
 	dpb "google.golang.org/protobuf/types/known/durationpb"
 	tspb "google.golang.org/protobuf/types/known/timestamppb"
@@ -1800,15 +1802,17 @@ func TestSendHealthMetricsToCloudMonitoring(t *testing.T) {
 	}
 
 	tests := []struct {
-		name        string
-		connections map[string]*sql.DB
-		want        []*mrpb.TimeSeries
+		name              string
+		connections       map[string]*sql.DB
+		timeSeriesCreator cloudmonitoring.TimeSeriesCreator
+		want              []*mrpb.TimeSeries
 	}{
 		{
 			name: "Healthy",
 			connections: map[string]*sql.DB{
 				"service_name1": healthyDB,
 			},
+			timeSeriesCreator: &cmfake.TimeSeriesCreator{},
 			want: []*mrpb.TimeSeries{
 				{
 					Metric: &mpb.Metric{
@@ -1843,6 +1847,7 @@ func TestSendHealthMetricsToCloudMonitoring(t *testing.T) {
 			connections: map[string]*sql.DB{
 				"service_name2": unhealthyDB,
 			},
+			timeSeriesCreator: &cmfake.TimeSeriesCreator{},
 			want: []*mrpb.TimeSeries{
 				{
 					Metric: &mpb.Metric{
@@ -1872,6 +1877,14 @@ func TestSendHealthMetricsToCloudMonitoring(t *testing.T) {
 				},
 			},
 		},
+		{
+			name: "SendError",
+			connections: map[string]*sql.DB{
+				"service_name1": healthyDB,
+			},
+			timeSeriesCreator: &cmfake.TimeSeriesCreator{Err: errors.New("send failed")},
+			want:              nil,
+		},
 	}
 
 	for _, tc := range tests {
@@ -1884,7 +1897,7 @@ func TestSendHealthMetricsToCloudMonitoring(t *testing.T) {
 						Zone:       "zone",
 					},
 				},
-				TimeSeriesCreator: &cmfake.TimeSeriesCreator{},
+				TimeSeriesCreator: tc.timeSeriesCreator,
 				connections:       tc.connections,
 			}
 
@@ -1894,6 +1907,181 @@ func TestSendHealthMetricsToCloudMonitoring(t *testing.T) {
 				t.Errorf("SendHealthMetricsToCloudMonitoring() returned diff (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+type deadlineRecordingTimeSeriesCreator struct {
+	calls          int
+	deadlines      []time.Time
+	hasDeadline    bool
+	blockFirstCall bool
+	blockAllCalls  bool
+	err            error
+}
+
+func (f *deadlineRecordingTimeSeriesCreator) CreateTimeSeries(ctx context.Context, _ *monitoringpb.CreateTimeSeriesRequest, _ ...gax.CallOption) error {
+	f.calls++
+	if d, ok := ctx.Deadline(); ok {
+		f.hasDeadline = true
+		f.deadlines = append(f.deadlines, d)
+	}
+	if f.blockAllCalls || (f.blockFirstCall && f.calls == 1) {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return f.err
+}
+
+func TestSendHealthMetricsToCloudMonitoringAppliesAttemptTimeout(t *testing.T) {
+	db, err := setupSQLiteDB(t)
+	if err != nil {
+		t.Fatalf("Failed to setup testing SQLite DB: %v", err)
+	}
+	defer db.Close()
+
+	creator := &deadlineRecordingTimeSeriesCreator{}
+	collector := &MetricCollector{
+		Config: &configpb.Configuration{
+			CloudProperties: &configpb.CloudProperties{
+				ProjectId:  "project-id",
+				InstanceId: "instance-id",
+				Zone:       "zone",
+			},
+		},
+		TimeSeriesCreator: creator,
+		BackOffs:          cloudmonitoring.NewBackOffIntervals(time.Millisecond, time.Millisecond),
+		connections:       map[string]*sql.DB{"service_name1": db},
+	}
+
+	before := time.Now()
+	got := collector.SendHealthMetricsToCloudMonitoring(t.Context())
+	after := time.Now()
+
+	if len(got) != 1 {
+		t.Errorf("SendHealthMetricsToCloudMonitoring() returned %d time series, want 1", len(got))
+	}
+	if !creator.hasDeadline || len(creator.deadlines) != 1 {
+		t.Fatalf("SendHealthMetricsToCloudMonitoring() recorded %d deadlines (hasDeadline=%v), want 1", len(creator.deadlines), creator.hasDeadline)
+	}
+	wantMin := before.Add(createTimeSeriesTimeout)
+	wantMax := after.Add(createTimeSeriesTimeout)
+	if creator.deadlines[0].Before(wantMin) || creator.deadlines[0].After(wantMax) {
+		t.Errorf("SendHealthMetricsToCloudMonitoring() CreateTimeSeries deadline = %v, want in [%v, %v]", creator.deadlines[0], wantMin, wantMax)
+	}
+}
+
+func TestSendHealthMetricsToCloudMonitoringEnforcesSendTimeout(t *testing.T) {
+	origSendTimeout := sendTimeSeriesTimeout
+	origAttemptTimeout := createTimeSeriesTimeout
+	sendTimeSeriesTimeout = 50 * time.Millisecond
+	createTimeSeriesTimeout = 15 * time.Millisecond
+	t.Cleanup(func() {
+		sendTimeSeriesTimeout = origSendTimeout
+		createTimeSeriesTimeout = origAttemptTimeout
+	})
+
+	db, err := setupSQLiteDB(t)
+	if err != nil {
+		t.Fatalf("Failed to setup testing SQLite DB: %v", err)
+	}
+	defer db.Close()
+
+	creator := &deadlineRecordingTimeSeriesCreator{blockAllCalls: true}
+	collector := &MetricCollector{
+		Config: &configpb.Configuration{
+			CloudProperties: &configpb.CloudProperties{
+				ProjectId:  "project-id",
+				InstanceId: "instance-id",
+				Zone:       "zone",
+			},
+		},
+		TimeSeriesCreator: creator,
+		BackOffs:          cloudmonitoring.NewBackOffIntervals(time.Millisecond, time.Millisecond),
+		connections:       map[string]*sql.DB{"service_name1": db},
+	}
+
+	if got := collector.SendHealthMetricsToCloudMonitoring(t.Context()); got != nil {
+		t.Errorf("SendHealthMetricsToCloudMonitoring() = %v, want nil when sendTimeSeriesTimeout expires", got)
+	}
+	if creator.calls < 2 {
+		t.Errorf("SendHealthMetricsToCloudMonitoring() made %d attempt(s), want >= 2 retries before overall timeout", creator.calls)
+	}
+}
+
+func TestSendHealthMetricsToCloudMonitoringRetriesAfterStalledAttempt(t *testing.T) {
+	origSendTimeout := sendTimeSeriesTimeout
+	origAttemptTimeout := createTimeSeriesTimeout
+	sendTimeSeriesTimeout = 200 * time.Millisecond
+	createTimeSeriesTimeout = 20 * time.Millisecond
+	t.Cleanup(func() {
+		sendTimeSeriesTimeout = origSendTimeout
+		createTimeSeriesTimeout = origAttemptTimeout
+	})
+
+	db, err := setupSQLiteDB(t)
+	if err != nil {
+		t.Fatalf("Failed to setup testing SQLite DB: %v", err)
+	}
+	defer db.Close()
+
+	creator := &deadlineRecordingTimeSeriesCreator{blockFirstCall: true}
+	collector := &MetricCollector{
+		Config: &configpb.Configuration{
+			CloudProperties: &configpb.CloudProperties{
+				ProjectId:  "project-id",
+				InstanceId: "instance-id",
+				Zone:       "zone",
+			},
+		},
+		TimeSeriesCreator: creator,
+		BackOffs:          cloudmonitoring.NewBackOffIntervals(time.Millisecond, time.Millisecond),
+		connections:       map[string]*sql.DB{"service_name1": db},
+	}
+
+	got := collector.SendHealthMetricsToCloudMonitoring(t.Context())
+	if len(got) != 1 {
+		t.Errorf("SendHealthMetricsToCloudMonitoring() returned %d time series, want 1 after retry", len(got))
+	}
+	if creator.calls != 2 {
+		t.Errorf("SendHealthMetricsToCloudMonitoring() made %d attempt(s), want 2", creator.calls)
+	}
+}
+
+func TestSendTimeSeriesRetriesAfterStalledAttempt(t *testing.T) {
+	origSendTimeout := sendTimeSeriesTimeout
+	origAttemptTimeout := createTimeSeriesTimeout
+	sendTimeSeriesTimeout = 200 * time.Millisecond
+	createTimeSeriesTimeout = 20 * time.Millisecond
+	t.Cleanup(func() {
+		sendTimeSeriesTimeout = origSendTimeout
+		createTimeSeriesTimeout = origAttemptTimeout
+	})
+
+	creator := &deadlineRecordingTimeSeriesCreator{blockFirstCall: true}
+	collector := &MetricCollector{
+		Config: &configpb.Configuration{
+			CloudProperties: &configpb.CloudProperties{
+				ProjectId: "project-id",
+			},
+		},
+		TimeSeriesCreator: creator,
+		BackOffs:          cloudmonitoring.NewBackOffIntervals(time.Millisecond, time.Millisecond),
+	}
+
+	ts := []*mrpb.TimeSeries{
+		{
+			Metric: &mpb.Metric{Type: metricURL + "/test"},
+		},
+	}
+	sent, batches, err := collector.sendTimeSeries(t.Context(), ts)
+	if err != nil {
+		t.Fatalf("sendTimeSeries() returned unexpected error: %v", err)
+	}
+	if sent != 1 || batches != 1 {
+		t.Errorf("sendTimeSeries() = (sent=%d, batches=%d), want (1, 1)", sent, batches)
+	}
+	if creator.calls != 2 {
+		t.Errorf("sendTimeSeries() made %d attempt(s), want 2", creator.calls)
 	}
 }
 
