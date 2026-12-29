@@ -21,7 +21,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -53,6 +58,9 @@ func (s *SQLServerMetrics) PingDB(ctx context.Context, gceService GCEInterface, 
 			if err := validateCredCfgSQL(s.Config.GetRemoteCollection(), runtime.GOOS == "windows", sqlCfg, guestCfg, cloudProps.GetInstanceId(), cloudProps.GetInstanceName()); err != nil {
 				return fmt.Errorf("%v for host: %s", err, sqlCfg.Host)
 			}
+			if err := s.checkSQLTarget(sqlCfg); err != nil {
+				return err
+			}
 			projectID := sqlCfg.ProjectID
 			if projectID == "" {
 				projectID = cloudProps.GetProjectId()
@@ -61,7 +69,7 @@ func (s *SQLServerMetrics) PingDB(ctx context.Context, gceService GCEInterface, 
 			if err != nil {
 				return fmt.Errorf("failed to get secret for host %s: %v", sqlCfg.Host, err)
 			}
-			conn := fmt.Sprintf("server=%s;user id=%s;password=%s;port=%d;encrypt=true;trustservercertificate=true;", sqlCfg.Host, sqlCfg.Username, pswd, sqlCfg.PortNumber)
+			conn := sqlConnectionURL(sqlCfg, pswd)
 			windows := false
 			if runtime.GOOS == "windows" {
 				windows = !guestCfg.LinuxRemote
@@ -274,6 +282,130 @@ func validateCredCfgGuest(remote, windows bool, guestCfg *sqlserverutils.GuestCo
 		return errors.New(errMsg)
 	}
 	return nil
+}
+
+// instanceNameRegexp matches a SQL Server instance name in a "host\instance" server value.
+var instanceNameRegexp = regexp.MustCompile(`^[A-Za-z0-9_$#]+$`)
+
+// hostNameRegexp matches a DNS or NetBIOS host name.
+var hostNameRegexp = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+// isWellFormedSQLHost reports whether target is a host name, an IP address or
+// a local alias understood by the SQL Server driver, optionally followed by
+// "\instance". Whitespace and connection string or URL delimiters are rejected.
+func isWellFormedSQLHost(target string) bool {
+	host, instance, hasInstance := strings.Cut(target, `\`)
+	if hasInstance && !instanceNameRegexp.MatchString(instance) {
+		return false
+	}
+	switch strings.ToLower(host) {
+	case "", ".", "(local)":
+		return true
+	}
+	return net.ParseIP(host) != nil || hostNameRegexp.MatchString(host)
+}
+
+// checkSQLTarget validates the SQL connection target. It must be called before
+// the secret for the target is read.
+func (s *SQLServerMetrics) checkSQLTarget(sqlCfg *sqlserverutils.SQLConfig) error {
+	// Remote collection is only supported from a Windows VM.
+	remote := s.Config.GetRemoteCollection() && runtime.GOOS == "windows"
+	hostname, err := os.Hostname()
+	if err != nil {
+		log.Logger.Warnw("Failed to get hostname, only loopback and local IP addresses are accepted as SQL hosts", "error", err)
+	}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		log.Logger.Warnw("Failed to get interface addresses, only loopback and the local hostname are accepted as SQL hosts", "error", err)
+	}
+	return validateSQLTarget(remote, sqlCfg, hostname, addrs)
+}
+
+// validateSQLTarget returns an error if the SQL connection target is invalid.
+//
+// The host must always be well formed. Unless remote collection is in effect,
+// it must also be local to this VM.
+func validateSQLTarget(remote bool, sqlCfg *sqlserverutils.SQLConfig, hostname string, addrs []net.Addr) error {
+	if !isWellFormedSQLHost(sqlCfg.Host) {
+		return fmt.Errorf(`invalid value for "host": %q is not a host name or an IP address, optionally followed by "\instance"`, sqlCfg.Host)
+	}
+	if remote {
+		return nil
+	}
+	if !isLocalHost(sqlCfg.Host, hostname, addrs) {
+		return fmt.Errorf(`invalid value for "host": %q is not local to this VM; local collection only connects to localhost, the VM's hostname, or one of its IP addresses`, sqlCfg.Host)
+	}
+	return nil
+}
+
+// sqlConnectionURL returns the connection string for sqlCfg as a sqlserver://
+// URL.
+//
+// Every value is encoded as a URL component, so a delimiter in the host, the
+// username or the password cannot add or override a connection property. The
+// line ending that often trails a Secret Manager secret is not part of the
+// password and is dropped.
+func sqlConnectionURL(sqlCfg *sqlserverutils.SQLConfig, password string) string {
+	host, instance, _ := strings.Cut(sqlCfg.Host, `\`)
+	switch strings.ToLower(host) {
+	case "", ".", "(local)":
+		host = "localhost"
+	}
+	u := &url.URL{
+		Scheme: "sqlserver",
+		User:   url.UserPassword(sqlCfg.Username, strings.TrimRight(password, "\r\n")),
+		Host:   net.JoinHostPort(host, strconv.Itoa(int(sqlCfg.PortNumber))),
+	}
+	if instance != "" {
+		u.Path = "/" + instance
+	}
+	q := url.Values{}
+	// Require encryption so that the driver fails the connection when the
+	// server does not negotiate TLS, rather than sending the login in plaintext.
+	q.Set("encrypt", "true")
+	q.Set("trustservercertificate", "true")
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// isLocalHost reports whether host, optionally followed by "\instance", refers
+// to this machine.
+//
+// The match is literal and no name resolution is done: host must be a local
+// alias understood by the SQL Server driver, a loopback IP address, an IP
+// address in addrs, or hostname (fully qualified or its first label).
+func isLocalHost(host, hostname string, addrs []net.Addr) bool {
+	host, instance, hasInstance := strings.Cut(host, `\`)
+	if hasInstance && !instanceNameRegexp.MatchString(instance) {
+		return false
+	}
+	switch strings.ToLower(host) {
+	case "", ".", "(local)", "localhost":
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() {
+			return true
+		}
+		for _, addr := range addrs {
+			switch a := addr.(type) {
+			case *net.IPNet:
+				if a.IP.Equal(ip) {
+					return true
+				}
+			case *net.IPAddr:
+				if a.IP.Equal(ip) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if hostname == "" {
+		return false
+	}
+	shortName, _, _ := strings.Cut(hostname, ".")
+	return strings.EqualFold(host, hostname) || strings.EqualFold(host, shortName)
 }
 
 // secretValue gets secret value from Secret Manager.

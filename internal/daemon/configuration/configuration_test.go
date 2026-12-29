@@ -1316,6 +1316,45 @@ func TestMergePMConfig(t *testing.T) {
 			wantVersion: "v1",
 		},
 		{
+			name: "PMCannotEnableSQLServerRemoteCollection",
+			startConfig: &cpb.Configuration{
+				ParameterManagerConfig: &cpb.ParameterManagerConfig{
+					Project: "p", Location: "l", ParameterName: "n",
+				},
+			},
+			pmResource: &parametermanager.Resource{
+				Data:    `{"sqlserver_configuration": {"remote_collection": true, "max_retries": 7}}`,
+				Version: "v1",
+			},
+			wantConfig: &cpb.Configuration{
+				SqlserverConfiguration: &cpb.SQLServerConfiguration{MaxRetries: 7},
+				ParameterManagerConfig: &cpb.ParameterManagerConfig{
+					Project: "p", Location: "l", ParameterName: "n",
+				},
+			},
+			wantVersion: "v1",
+		},
+		{
+			name: "PMKeepsSQLServerRemoteCollectionEnabledInConfig",
+			startConfig: &cpb.Configuration{
+				SqlserverConfiguration: &cpb.SQLServerConfiguration{RemoteCollection: true},
+				ParameterManagerConfig: &cpb.ParameterManagerConfig{
+					Project: "p", Location: "l", ParameterName: "n",
+				},
+			},
+			pmResource: &parametermanager.Resource{
+				Data:    `{"sqlserver_configuration": {"remote_collection": true, "max_retries": 7}}`,
+				Version: "v1",
+			},
+			wantConfig: &cpb.Configuration{
+				SqlserverConfiguration: &cpb.SQLServerConfiguration{RemoteCollection: true, MaxRetries: 7},
+				ParameterManagerConfig: &cpb.ParameterManagerConfig{
+					Project: "p", Location: "l", ParameterName: "n",
+				},
+			},
+			wantVersion: "v1",
+		},
+		{
 			name: "PMFetchError",
 			startConfig: &cpb.Configuration{
 				LogToCloud: proto.Bool(true),

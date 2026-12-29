@@ -410,6 +410,11 @@ func WriteConfigToFile(config *cpb.Configuration, path string, write WriteConfig
 	return write(path, content, 0644)
 }
 
+// mergePMConfig merges the configuration stored in Parameter Manager, if any,
+// into config.
+//
+// SQL Server remote collection is the exception: it stays off unless config
+// already enables it, so it can only be enabled in the configuration file.
 func mergePMConfig(ctx context.Context, pmClient *parametermanager.Client, config *cpb.Configuration) (*cpb.Configuration, string) {
 	pmConfig := config.GetParameterManagerConfig()
 	if pmConfig == nil {
@@ -426,7 +431,12 @@ func mergePMConfig(ctx context.Context, pmClient *parametermanager.Client, confi
 		log.Logger.Errorw("Failed to unmarshal Parameter Manager payload", "error", err)
 		return config, ""
 	}
+	remoteCollection := config.GetSqlserverConfiguration().GetRemoteCollection()
 	proto.Merge(config, remoteConfig)
+	if !remoteCollection && config.GetSqlserverConfiguration().GetRemoteCollection() {
+		log.Logger.Error("Ignoring sqlserver_configuration.remote_collection from Parameter Manager; enable it in the configuration file on the VM")
+		config.GetSqlserverConfiguration().RemoteCollection = false
+	}
 	log.Logger.Info("Configuration successfully merged with Parameter Manager payload")
 	return config, resource.Version
 }

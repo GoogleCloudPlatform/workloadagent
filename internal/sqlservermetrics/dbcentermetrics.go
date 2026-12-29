@@ -18,7 +18,6 @@ package sqlservermetrics
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/GoogleCloudPlatform/workloadagent/internal/databasecenter"
 	"github.com/GoogleCloudPlatform/workloadagent/internal/sqlservermetrics/sqlcollector"
@@ -37,6 +36,11 @@ func (s *SQLServerMetrics) dbCenterMetrics(ctx context.Context) databasecenter.D
 				log.Logger.Errorw("Invalid credential configuration", "error", err)
 				continue
 			}
+			if err := s.checkSQLTarget(sqlCfg); err != nil {
+				usagemetrics.Error(usagemetrics.SQLServerInvalidConfigurationsError)
+				log.Logger.Errorw("Invalid credential configuration", "error", err)
+				continue
+			}
 			projectID := sqlCfg.ProjectID
 			if projectID == "" {
 				projectID = sip.ProjectID
@@ -47,8 +51,7 @@ func (s *SQLServerMetrics) dbCenterMetrics(ctx context.Context) databasecenter.D
 				log.Logger.Errorw("Failed to get secret value", "error", err)
 				continue
 			}
-			conn := fmt.Sprintf("server=%s;user id=%s;password=%s;port=%d;encrypt=true;trustservercertificate=true;", sqlCfg.Host, sqlCfg.Username, pswd, sqlCfg.PortNumber)
-			c, err := sqlcollector.NewV1("sqlserver", conn, false)
+			c, err := sqlcollector.NewV1("sqlserver", sqlConnectionURL(sqlCfg, pswd), false)
 			if err != nil {
 				log.Logger.Errorw("Failed to run sql collection", "error", err)
 				continue
